@@ -431,9 +431,9 @@ async function exportText(text, name){
   } catch(e){ S.error = '无法保存：' + e.message; render(); }
 }
 
-/* 统一导出入口：ZIP 来源 → 重打包成 ZIP（文件名加 -改）；单文件来源 → 原样文本导出 */
+/* 统一导出入口：ZIP 来源 → 重打包成 ZIP（文件名加 _改）；单文件来源 → 原样文本导出 */
 async function exportSave(){
-  if (S.zip) return exportZip(S.work, false, '-改');
+  if (S.zip) return exportZip(S.work, false, '_改');
   return exportText(S.work, S.fileName||'SaveGame');
 }
 /* 把 text 作为主存档替换进原 ZIP，打包下载；suffix 附加在文件名末尾 */
