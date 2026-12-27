@@ -105,6 +105,15 @@ html[data-theme=dark] .float-ico{background:linear-gradient(150deg,#34334a,#2625
 .hero-sub{margin-top:10px;font-size:13px;color:var(--muted);position:relative;z-index:2}
 .chips{display:flex;gap:8px;margin-top:14px;flex-wrap:wrap;position:relative;z-index:2}
 .chip{font-size:12px;padding:6px 12px;border-radius:99px;background:var(--pill);color:var(--ink);font-weight:600}
+.actor-bar{margin-top:16px;padding:12px 14px;border-radius:16px;position:relative;z-index:2;
+  background:color-mix(in srgb,var(--surface) 78%,transparent);border:1px solid var(--line)}
+.actor-title{font-size:12px;font-weight:700;color:var(--muted);margin-bottom:9px}
+.actor-list{display:flex;gap:8px;flex-wrap:wrap}
+.actor{display:inline-flex;align-items:center;gap:6px;padding:7px 12px;border-radius:99px;background:var(--pill);font-size:13px;font-weight:600;max-width:100%}
+.actor.on{background:var(--dark);color:var(--dark-ink)}
+.actor-tag{font-size:10px;opacity:.7;font-weight:700}
+.actor-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.actor-note{margin:9px 0 0;font-size:11.5px;color:var(--muted);line-height:1.5}
 
 /* 卡片 */
 .card{background:var(--surface);border-radius:var(--radius);padding:4px 16px;margin-bottom:14px;box-shadow:var(--shadow)}
@@ -231,12 +240,62 @@ function listOf(parent, name){
   for (let c = parent.firstElementChild; c; c = c.nextElementSibling){ if (c.nodeName === name) out.push(c); }
   return out;
 }
-function slotsOf(doc){ return listOf(find(doc, ['player','items']), 'Item'); }
+function childOf(node, name){
+  if (!node) return null;
+  for (let c = node.firstElementChild; c; c = c.nextElementSibling){ if (c.nodeName === name) return c; }
+  return null;
+}
+function childrenOf(node, name){
+  const out = [];
+  if (!node) return out;
+  for (let c = node.firstElementChild; c; c = c.nextElementSibling){ if (c.nodeName === name) out.push(c); }
+  return out;
+}
 function slotTitle(el){
   const name = el && el.querySelector('name');
   return name ? (name.textContent || '?') : '空';
 }
-function expEl(doc){ return listOf(find(doc, ['player','experiencePoints']), 'int')[1] || null; }
+
+/* 联机档里队友数据以 <Farmer> 节点跟房主 <player> 并列在同一个存档 XML 中。
+   这里按文本位置列出所有角色块，供补丁把修改严格限定在选中角色内。 */
+function decodeXml(s){
+  return String(s == null ? '' : s)
+    .replace(/&amp;/g,'&').replace(/&lt;/g,'<').replace(/&gt;/g,'>')
+    .replace(/&quot;/g,'"').replace(/&apos;/g,"'")
+    .replace(/&#(\d+);/g,(_,d)=>String.fromCharCode(+d))
+    .replace(/&#x([0-9a-fA-F]+);/g,(_,h)=>String.fromCharCode(parseInt(h,16)));
+}
+function nameOfBlock(body){
+  const m = /<name>([\s\S]*?)<\/name>/.exec(body);
+  return m ? (decodeXml(m[1].trim()) || '?') : '?';
+}
+function actorRanges(text){
+  const out = [];
+  const host = /<player\b[^>]*>([\s\S]*?)<\/player>/.exec(text);
+  if (host) out.push({ isHost:true, fhIndex:-1, name:nameOfBlock(host[1]), start:host.index, end:host.index + host[0].length });
+  const pushFarmers = (src, base) => {
+    const re = /<Farmer\b[^>]*>([\s\S]*?)<\/Farmer>/g;
+    let m;
+    while ((m = re.exec(src))){
+      out.push({ isHost:false, fhIndex:fhIndex++, name:nameOfBlock(m[1]), start:base + m.index, end:base + m.index + m[0].length });
+    }
+  };
+  let fhIndex = 0;
+  const fh = /<farmhands\b[^>]*>([\s\S]*?)<\/farmhands>/.exec(text);
+  if (fh){
+    const inner = fh[1];
+    pushFarmers(inner, fh.index + fh[0].indexOf(inner));
+  }
+  if (!fhIndex) pushFarmers(text, 0); // 兜底：无 farmhands 包裹层时全局找 <Farmer>
+  return out;
+}
+function actorNode(doc, actor){
+  if (!actor) return find(doc, ['player']);
+  if (actor.isHost) return find(doc, ['player']);
+  const inWrap = childrenOf(find(doc, ['farmhands']), 'Farmer');
+  const list = inWrap.length ? inWrap : Array.from(doc.getElementsByTagName('Farmer'));
+  return list[actor.fhIndex] || null;
+}
 function allowFlags(doc){
   const out = [];
   const root = doc.documentElement;
@@ -258,16 +317,22 @@ function verify(text){
 }
 
 /* ——— 文本级补丁：只动该动的字节 ——— */
-function bagRange(text){
-  const start = text.indexOf('<items>');
-  if (start < 0) throw new Error('存档里找不到玩家背包');
+function scopeOf(text, range){
+  return range
+    ? { pre:text.slice(0,range.start), mid:text.slice(range.start,range.end), post:text.slice(range.end) }
+    : { pre:'', mid:text, post:'' };
+}
+function bagRangeLocal(mid){
+  const start = mid.indexOf('<items>');
+  if (start < 0) throw new Error('当前角色找不到背包');
   const open = start + '<items>'.length;
-  const end = text.indexOf('</items>', open);
+  const end = mid.indexOf('</items>', open);
   if (end < 0) throw new Error('背包节点不完整');
   return { open, end };
 }
-function patchFishing(text, level, exp){
-  let out = text;
+function patchFishing(text, level, exp, range){
+  const sc = scopeOf(text, range);
+  let out = sc.mid;
   const lvl = /<fishingLevel>-?\d+<\/fishingLevel>/;
   if (!lvl.test(out)) throw new Error('找不到钓鱼等级字段');
   out = out.replace(lvl, '<fishingLevel>' + level + '</fishingLevel>');
@@ -278,12 +343,13 @@ function patchFishing(text, level, exp){
   if (ints.length < 5) throw new Error('经验数组不完整');
   ints[1] = '<int>' + exp + '</int>';
   out = out.slice(0, m.index) + '<experiencePoints>' + ints.join('') + '</experiencePoints>' + out.slice(m.index + m[0].length);
-  return out;
+  return sc.pre + out + sc.post;
 }
-function patchPrepend(text, xmlList){
+function patchPrepend(text, xmlList, range){
   if (!xmlList.length) return text;
-  const { open, end } = bagRange(text);
-  const block = text.slice(open, end);
+  const sc = scopeOf(text, range);
+  const { open, end } = bagRangeLocal(sc.mid);
+  const block = sc.mid.slice(open, end);
   let outBlock = xmlList.join('') + block;
   let remove = xmlList.length;
   while (remove > 0){
@@ -292,19 +358,20 @@ function patchPrepend(text, xmlList){
     outBlock = outBlock.slice(0, outBlock.length - m[0].length);
     remove--;
   }
-  return text.slice(0, open) + outBlock + text.slice(end);
+  return sc.pre + sc.mid.slice(0, open) + outBlock + sc.mid.slice(end) + sc.post;
 }
-function patchBagSize(text, n){
+function patchBagSize(text, n, range){
   const target = Math.max(12, Math.min(36, Math.round(Number(n) || 0)));
-  const { open, end } = bagRange(text);
-  const block = text.slice(open, end);
+  const sc = scopeOf(text, range);
+  const { open, end } = bagRangeLocal(sc.mid);
+  const block = sc.mid.slice(open, end);
   const count = (block.match(/<Item[\s/>]/g) || []).length;
   let pad = '';
   for (let i = count; i < target; i++) pad += EMPTY_SLOT;
-  let out = text.slice(0, open) + block + pad + text.slice(end);
+  let mid = sc.mid.slice(0, open) + block + pad + sc.mid.slice(end);
   const mi = /<maxItems>-?\d+<\/maxItems>/;
-  if (mi.test(out)) out = out.replace(mi, '<maxItems>' + target + '</maxItems>');
-  return out;
+  if (mi.test(mid)) mid = mid.replace(mi, '<maxItems>' + target + '</maxItems>');
+  return sc.pre + mid + sc.post;
 }
 function patchFlag(text, name, value){
   const re = new RegExp('<' + name + '>[^<]*</' + name + '>');
@@ -317,6 +384,7 @@ function patchFlag(text, name, value){
 /* ——— 状态 ——— */
 const S = {
   fileName:'', raw:'', work:'', doc:null, sum:null,
+  actors:[], actorIdx:0,  // 联机档角色列表：房主 <player> + 队友 <Farmer>
   tab:'fish', level:60, exp:15000, withRod:true,
   picked:KIT.map(() => true), log:[], error:'', toast:'', undo:null,
   zip:null,          // 从 ZIP 导入时保存 { z, mainEntry }，用于原样重打包导出
@@ -324,15 +392,19 @@ const S = {
   zipOrigin:'',      // 原始 ZIP 文件名（用于导出包命名）
 };
 
+function curRange(text){ return actorRanges(text || S.work)[S.actorIdx] || null; }
 function summarize(){
   const doc = S.doc;
-  const slots = slotsOf(doc).map(slotTitle);
+  const node = actorNode(doc, S.actors[S.actorIdx]);
+  const slots = childrenOf(childOf(node, 'items'), 'Item').map(slotTitle);
+  const exps = childrenOf(childOf(node, 'experiencePoints'), 'int');
+  const expNode = exps[1];
   return {
-    player: readText(doc, ['player','name'], '?'),
-    farm: readText(doc, ['player','farmName'], '?'),
-    fishing: readText(doc, ['player','fishingLevel'], '0'),
-    exp: expEl(doc) ? expEl(doc).textContent : '?',
-    maxItems: readText(doc, ['player','maxItems'], '0'),
+    player: childOf(node, 'name') ? (childOf(node, 'name').textContent || '').trim() : '?',
+    farm: childOf(node, 'farmName') ? (childOf(node, 'farmName').textContent || '').trim() : '',
+    fishing: childOf(node, 'fishingLevel') ? (childOf(node, 'fishingLevel').textContent || '').trim() : '0',
+    exp: expNode ? expNode.textContent : '?',
+    maxItems: childOf(node, 'maxItems') ? (childOf(node, 'maxItems').textContent || '').trim() : '0',
     slots,
     flags: allowFlags(doc),
     used: slots.filter(s => s !== '空').length,
@@ -343,6 +415,7 @@ function loadText(text, name){
   const doc = parseSave(text);
   const clean = cleanXml(text); // 保存清洗后的干净文本，保证导出校验能过
   S.doc = doc; S.work = clean; S.raw = clean; S.fileName = name;
+  S.actors = actorRanges(clean); S.actorIdx = 0;
   S.undo = null; S.log = []; S.error = ''; S.sum = summarize();
   render();
 }
@@ -353,6 +426,7 @@ function commit(nextText, lines){
   S.undo = S.work;
   S.work = nextText;
   S.doc = parseSave(nextText);
+  S.actors = actorRanges(nextText);
   S.sum = summarize();
   S.log = lines; S.error = '';
   render();
@@ -363,14 +437,15 @@ function runAll(){
     const lines = [];
     const lv = Math.round(Number(S.level) || 0);
     const ex = Math.round(Number(S.exp) || 0);
-    let t = patchFishing(S.work, lv, ex);
-    lines.push('✓ 钓鱼等级 ' + lv + ' 级，经验 ' + ex);
+    const who = S.actors[S.actorIdx] ? S.actors[S.actorIdx].name : '房主';
+    let t = patchFishing(S.work, lv, ex, curRange(S.work));
+    lines.push('✓ ' + who + '：钓鱼等级 ' + lv + ' 级，经验 ' + ex);
     if (S.withRod){
       const names = S.sum.slots.filter(n => n !== '空');
       if (names.includes(ROD.name)) lines.push('· 背包里已经有「' + ROD.zh + '」了，跳过');
       else {
-        t = patchPrepend(t, [ROD.xml]);
-        lines.push('✓ ' + ROD.zh + ' → 第 1 格');
+        t = patchPrepend(t, [ROD.xml], curRange(t));
+        lines.push('✓ ' + who + '：' + ROD.zh + ' → 第 1 格');
         if (names.length) lines.push('· 原有 ' + names.length + ' 件道具顺次后移，一件没丢');
       }
     }
@@ -382,14 +457,15 @@ function runBag(){
   try {
     const chosen = KIT.filter((_, i) => S.picked[i]);
     if (!chosen.length){ S.error = '先勾选要放入的装备'; render(); return; }
+    const who = S.actors[S.actorIdx] ? S.actors[S.actorIdx].name : '房主';
     const names = S.sum.slots.filter(n => n !== '空');
     const entries = chosen.filter(e => !(e.dedupe && names.includes(e.name)));
     const skipped = chosen.length - entries.length;
-    const lines = ['✓ 背包 ' + BAG + ' 格'];
+    const lines = ['✓ ' + who + '：背包 ' + BAG + ' 格'];
     if (skipped) lines.push('· ' + skipped + ' 件背包里已经有了，跳过');
-    let t = patchBagSize(S.work, BAG);
+    let t = patchBagSize(S.work, BAG, curRange(S.work));
     if (entries.length){
-      t = patchPrepend(t, entries.map(e => e.xml));
+      t = patchPrepend(t, entries.map(e => e.xml), curRange(t));
       entries.forEach((e, i) => lines.push('✓ ' + e.zh + ' → 第 ' + (i + 1) + ' 格'));
       if (names.length) lines.push('· 原有 ' + names.length + ' 件道具顺次后移，一件没丢');
     }
@@ -405,7 +481,9 @@ function toggleFlag(name, value){
 function undo(){
   if (!S.undo) return;
   const prev = S.undo; S.undo = null;
-  S.work = prev; S.doc = parseSave(prev); S.sum = summarize();
+  S.work = prev; S.doc = parseSave(prev);
+  S.actors = actorRanges(prev);
+  S.sum = summarize();
   S.log = ['↩ 已撤销上一次修改']; S.error = '';
   render();
 }
@@ -527,6 +605,7 @@ function render(){
   }
 
   const sum=S.sum;
+  const multi=S.actors.length>1;
   const tabs=[['fish','钓鱼修改'],['bag','背包工具'],['cheat','作弊开关']].map(([id,zh])=>
     '<button data-tab="'+id+'" class="'+(S.tab===id?'on':'')+'">'+zh+'</button>').join('');
 
@@ -596,9 +675,18 @@ function render(){
       '<section class="hero">'+waveSvg('wave-a')+waveSvg('wave-b')+
         '<div class="hero-top"><span class="hero-file">'+esc(S.fileName)+'</span><button class="hero-swap" id="swap">换文件</button></div>'+
         '<div class="hero-main"><span class="hero-num">'+esc(sum.fishing)+'</span><span class="hero-unit">级 · 钓鱼</span></div>'+
-        '<div class="hero-sub">'+esc(sum.player)+' · '+esc(sum.farm)+' 农场 · 经验 '+esc(sum.exp)+'</div>'+
+        '<div class="hero-sub">'+esc(sum.player)+(multi?'（'+(S.actors[S.actorIdx].isHost?'房主':'队友')+'）':'')+(sum.farm?' · '+esc(sum.farm)+' 农场':'')+' · 经验 '+esc(sum.exp)+'</div>'+
         '<div class="chips"><span class="chip">背包 '+sum.used+'/'+BAG+'</span>'+
           '<span class="chip">鱼竿 '+(sum.slots.includes('Advanced Iridium Rod')?'✓ 已有':'待放入')+'</span></div>'+
+        (multi?'<div class="actor-bar">'+
+          '<div class="actor-title">联机档 · 选择要修改的角色</div>'+
+          '<div class="actor-list">'+S.actors.map((a,i)=>
+            '<button data-actor="'+i+'" class="actor'+(i===S.actorIdx?' on':'')+'">'+
+              '<span class="actor-tag">'+(a.isHost?'房主':'队友')+'</span>'+
+              '<span class="actor-name">'+esc(a.name)+'</span>'+
+            '</button>').join('')+'</div>'+
+          '<p class="actor-note">只改选中的角色 · 改完需所有人退出、房主重开房间后生效</p>'+
+        '</div>':'')+
       '</section>'+
       body+logHtml+
       (S.error?'<div class="banner error">'+esc(S.error)+'</div>':'')+
@@ -624,6 +712,11 @@ function bind(){
     else exportText(S.raw,(S.fileName||'SaveGame')+'_备份');
   });
   document.getElementById('undo').addEventListener('click',undo);
+  document.querySelectorAll('[data-actor]').forEach(b=>b.addEventListener('click',()=>{
+    const i=Number(b.dataset.actor);
+    if(i===S.actorIdx||!S.actors[i])return;
+    S.actorIdx=i; S.sum=summarize(); S.log=[]; S.error=''; render();
+  }));
   document.querySelectorAll('[data-tab]').forEach(b=>b.addEventListener('click',()=>{S.tab=b.dataset.tab;render();}));
   document.querySelectorAll('[data-rod]').forEach(b=>b.addEventListener('click',()=>{S.withRod=!S.withRod;render();}));
   document.querySelectorAll('[data-pick]').forEach(b=>b.addEventListener('click',()=>{
